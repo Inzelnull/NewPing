@@ -13,6 +13,10 @@
 //! - ホスト名/IPアドレスのIPv4名前解決
 
 use std::net::{IpAddr, Ipv4Addr, ToSocketAddrs};
+#[cfg(windows)]
+use std::cell::RefCell;
+#[cfg(windows)]
+use std::sync::OnceLock;
 
 /// Ping対象ターゲット情報
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -63,48 +67,76 @@ pub fn resolve_target_ipv4(target_ip: &str) -> Option<Ipv4Addr> {
     None
 }
 
-/// ペイロードバッファを生成するヘルパー関数（32〜10000バイト）
+/// 10000バイト固定の静的ペイロードテンプレート（初回のみ確保し、以降のPing送信ではゼロアロケーションでスライス参照）
+#[cfg(windows)]
+static PAYLOAD_TEMPLATE: OnceLock<Box<[u8]>> = OnceLock::new();
+
 #[cfg(windows)]
 #[inline]
-fn generate_payload(size: usize) -> Vec<u8> {
+fn payload_slice(size: usize) -> &'static [u8] {
     let clamped_size = size.clamp(32, 10000);
-    let mut send_data = vec![0u8; clamped_size];
-    let pattern = b"AntigravityNewPingPayloadData123";
-    let pattern_len = pattern.len();
-    let mut offset = 0;
-    while offset + pattern_len <= clamped_size {
-        send_data[offset..offset + pattern_len].copy_from_slice(pattern);
-        offset += pattern_len;
-    }
-    if offset < clamped_size {
-        send_data[offset..].copy_from_slice(&pattern[..clamped_size - offset]);
-    }
-    send_data
+    let template = PAYLOAD_TEMPLATE.get_or_init(|| {
+        let mut buf = vec![0u8; 10000];
+        let pattern = b"AntigravityNewPingPayloadData123";
+        let pattern_len = pattern.len();
+        let mut offset = 0;
+        while offset + pattern_len <= buf.len() {
+            buf[offset..offset + pattern_len].copy_from_slice(pattern);
+            offset += pattern_len;
+        }
+        if offset < buf.len() {
+            let rem = buf.len() - offset;
+            buf[offset..].copy_from_slice(&pattern[..rem]);
+        }
+        buf.into_boxed_slice()
+    });
+    &template[..clamped_size]
 }
 
-/// 解決済みIPv4アドレスに対してWindowsネイティブの IcmpSendEcho API でPingを送信する
+/// ワーカースレッドごとに再利用するWin32 ICMPコンテキスト（ハンドルと応答バッファを再利用して毎回のシステムコール・ヒープ確保を排除）
 #[cfg(windows)]
-pub fn ping_resolved_ip(ipv4: Ipv4Addr, timeout_ms: u32, packet_size: u32) -> (bool, Option<u32>, bool) {
-    use std::ffi::c_void;
-    use std::mem::size_of;
-    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
-    use windows_sys::Win32::NetworkManagement::IpHelper::{
-        IcmpCloseHandle, IcmpCreateFile, IcmpSendEcho, ICMP_ECHO_REPLY, IP_OPTION_INFORMATION,
-    };
+struct ThreadIcmpContext {
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    reply_buf: Vec<u8>,
+}
 
-    unsafe {
-        // ICMP 送信用ハンドルを開く
-        let handle = IcmpCreateFile();
-        if handle == INVALID_HANDLE_VALUE {
-            return (false, None, false);
+#[cfg(windows)]
+impl ThreadIcmpContext {
+    fn open() -> Option<Self> {
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::NetworkManagement::IpHelper::{IcmpCreateFile, ICMP_ECHO_REPLY};
+        let handle = unsafe { IcmpCreateFile() };
+        if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+            return None;
         }
+        // 初期サイズ: 標準32B〜MTU1472Bまで再確保不要なサイズを確保
+        let initial_cap = std::mem::size_of::<ICMP_ECHO_REPLY>() + 1500 + 16;
+        Some(Self {
+            handle,
+            reply_buf: vec![0u8; initial_cap],
+        })
+    }
 
-        let octets = ipv4.octets();
-        // ネットワークバイトオーダーのIPv4アドレスを32ビット値に変換
-        let ip_val = u32::from_ne_bytes(octets);
+    fn send_echo(
+        &mut self,
+        ip_val: u32,
+        send_data: &[u8],
+        timeout_ms: u32,
+    ) -> Result<(bool, Option<u32>), u32> {
+        use std::ffi::c_void;
+        use std::mem::size_of;
+        use windows_sys::Win32::Foundation::{GetLastError, ERROR_INVALID_HANDLE};
+        use windows_sys::Win32::NetworkManagement::IpHelper::{
+            IcmpSendEcho, ICMP_ECHO_REPLY, IP_OPTION_INFORMATION,
+        };
 
-        // 要求されたパケットサイズのペイロードバッファを生成
-        let send_data = generate_payload(packet_size as usize);
+        let header_size = size_of::<ICMP_ECHO_REPLY>();
+        let reply_size = header_size + send_data.len().max(8) + 8;
+        if self.reply_buf.len() < reply_size {
+            self.reply_buf.resize(reply_size, 0);
+        }
+        // 前回応答のヘッダ領域のみゼロクリア
+        self.reply_buf[..header_size].fill(0);
 
         // IPオプション設定: IP_FLAG_DF (0x02) により「パケット分割不可 (Don't Fragment)」を設定
         let ip_options = IP_OPTION_INFORMATION {
@@ -115,40 +147,102 @@ pub fn ping_resolved_ip(ipv4: Ipv4Addr, timeout_ms: u32, packet_size: u32) -> (b
             OptionsData: std::ptr::null_mut(),
         };
 
-        // 応答用バッファ領域を確保 (ICMP_ECHO_REPLY構造体 + ペイロード長 + 予備ヘッダ領域)
-        let reply_size = size_of::<ICMP_ECHO_REPLY>() + send_data.len() + 8;
-        let mut reply_buffer: Vec<u8> = vec![0u8; reply_size];
+        let reply_count = unsafe {
+            IcmpSendEcho(
+                self.handle,
+                ip_val,
+                send_data.as_ptr() as *const c_void,
+                send_data.len() as u16,
+                &ip_options as *const IP_OPTION_INFORMATION,
+                self.reply_buf.as_mut_ptr() as *mut c_void,
+                reply_size as u32,
+                timeout_ms,
+            )
+        };
 
-        // Windows IpHelper の IcmpSendEcho を呼び出してPingを送信
-        let reply_count = IcmpSendEcho(
-            handle,
-            ip_val,
-            send_data.as_ptr() as *const c_void,
-            send_data.len() as u16,
-            &ip_options as *const IP_OPTION_INFORMATION,
-            reply_buffer.as_mut_ptr() as *mut c_void,
-            reply_size as u32,
-            timeout_ms,
-        );
-
-        // ICMPハンドルをクローズしてリソース解放
-        IcmpCloseHandle(handle);
-
-        // 応答が受信できたか検証
         if reply_count > 0 {
-            let reply = &*(reply_buffer.as_ptr() as *const ICMP_ECHO_REPLY);
+            let reply = unsafe { &*(self.reply_buf.as_ptr() as *const ICMP_ECHO_REPLY) };
             // Status == 0 (IP_SUCCESS) であれば疎通成功
             if reply.Status == 0 {
-                return (true, Some(reply.RoundTripTime), false);
+                return Ok((true, Some(reply.RoundTripTime)));
             }
+            return Ok((false, None));
         }
 
-        (false, None, false)
+        let err = unsafe { GetLastError() };
+        if err == ERROR_INVALID_HANDLE {
+            return Err(err);
+        }
+
+        Ok((false, None))
     }
 }
 
-/// macOS環境向け: OS標準の `/sbin/ping` (BSD ping) を用いてPingを実行
+#[cfg(windows)]
+impl Drop for ThreadIcmpContext {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::NetworkManagement::IpHelper::IcmpCloseHandle;
+        if self.handle != INVALID_HANDLE_VALUE && !self.handle.is_null() {
+            unsafe {
+                IcmpCloseHandle(self.handle);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+thread_local! {
+    static ICMP_CTX: RefCell<Option<ThreadIcmpContext>> = const { RefCell::new(None) };
+}
+
+/// 解決済みIPv4アドレスに対してWindowsネイティブの IcmpSendEcho API でPingを送信する
+/// スレッドローカルなICMPハンドルおよび応答バッファを再利用し、毎回のハンドル生成/解放とヒープ確保を排除
+#[cfg(windows)]
+pub fn ping_resolved_ip(ipv4: Ipv4Addr, timeout_ms: u32, packet_size: u32) -> (bool, Option<u32>, bool) {
+    let ip_val = u32::from_ne_bytes(ipv4.octets());
+    let send_data = payload_slice(packet_size as usize);
+
+    ICMP_CTX.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.is_none() {
+            *slot = ThreadIcmpContext::open();
+        }
+        let Some(ctx) = slot.as_mut() else {
+            return (false, None, false);
+        };
+
+        match ctx.send_echo(ip_val, send_data, timeout_ms) {
+            Ok((success, rtt)) => (success, rtt, false),
+            Err(_) => {
+                // OSスリープ復帰等でハンドルが無効化された場合は再生成して1回リトライ
+                *slot = ThreadIcmpContext::open();
+                if let Some(new_ctx) = slot.as_mut() {
+                    if let Ok((success, rtt)) = new_ctx.send_echo(ip_val, send_data, timeout_ms) {
+                        return (success, rtt, false);
+                    }
+                }
+                (false, None, false)
+            }
+        }
+    })
+}
+
+/// 非同期Ping実行エントリポイント（Windows: スレッドプール上で再利用ハンドル実行）
+#[cfg(windows)]
+pub async fn ping_resolved_ip_async(
+    ipv4: Ipv4Addr,
+    timeout_ms: u32,
+    packet_size: u32,
+) -> (bool, Option<u32>, bool) {
+    tokio::task::spawn_blocking(move || ping_resolved_ip(ipv4, timeout_ms, packet_size))
+        .await
+        .unwrap_or((false, None, false))
+}
+
+/// macOS環境向け: OS標準の `/sbin/ping` (BSD ping) を用いてPingを実行（同期版・テスト互換用）
 #[cfg(target_os = "macos")]
+#[allow(dead_code)]
 pub fn ping_resolved_ip(ipv4: Ipv4Addr, timeout_ms: u32, packet_size: u32) -> (bool, Option<u32>, bool) {
     use std::process::Command;
 
@@ -156,12 +250,6 @@ pub fn ping_resolved_ip(ipv4: Ipv4Addr, timeout_ms: u32, packet_size: u32) -> (b
     let packet_size_str = packet_size.clamp(32, 10000).to_string();
     let timeout_str = timeout_ms.to_string();
 
-    // macOS BSD ping オプション:
-    // -c 1: 1パケット送信
-    // -n: DNS逆引き（ホスト名検索）を行わずIP数値のみ表示（遅延防止）
-    // -W <timeout_ms>: 応答待ちタイムアウト (ミリ秒)
-    // -s <packet_size>: データペイロードサイズ (バイト)
-    // -D: Don't Fragment (DF) ビット付与
     let output = Command::new("/sbin/ping")
         .args([
             "-c", "1",
@@ -176,9 +264,13 @@ pub fn ping_resolved_ip(ipv4: Ipv4Addr, timeout_ms: u32, packet_size: u32) -> (b
     let (mut success, mut rtt) = match output {
         Ok(out) => {
             let stdout_str = String::from_utf8_lossy(&out.stdout);
-            let stderr_str = String::from_utf8_lossy(&out.stderr);
-            let combined = format!("{}\n{}", stdout_str, stderr_str);
-            parse_bsd_ping_output(&combined)
+            let parsed = parse_bsd_ping_output(&stdout_str);
+            if parsed.0 || out.stderr.is_empty() {
+                parsed
+            } else {
+                let stderr_str = String::from_utf8_lossy(&out.stderr);
+                parse_bsd_ping_output(&stderr_str)
+            }
         }
         Err(_) => (false, None),
     };
@@ -186,8 +278,6 @@ pub fn ping_resolved_ip(ipv4: Ipv4Addr, timeout_ms: u32, packet_size: u32) -> (b
     let mut is_fallback = false;
 
     // macOS Sequoia Local Network Privacy (TCC) 回避用フェイルセーフ:
-    // プライベートIP(LAN)宛てで /sbin/ping が遮断・パケットロスとなった場合、
-    // SUID root 権限を持つ /usr/sbin/traceroute (1ホップ・単一プローブ) でフォールバック計測を実行
     if !success && (ipv4.is_private() || ipv4.is_link_local()) {
         let timeout_secs = ((timeout_ms + 999) / 1000).clamp(1, 5).to_string();
         let tr_output = Command::new("/usr/sbin/traceroute")
@@ -199,6 +289,75 @@ pub fn ping_resolved_ip(ipv4: Ipv4Addr, timeout_ms: u32, packet_size: u32) -> (b
                 &ip_str,
             ])
             .output();
+
+        if let Ok(out) = tr_output {
+            let tr_stdout = String::from_utf8_lossy(&out.stdout);
+            let (tr_ok, tr_rtt) = parse_traceroute_one_hop(&tr_stdout, &ip_str);
+            if tr_ok {
+                success = true;
+                rtt = tr_rtt;
+                is_fallback = true;
+            }
+        }
+    }
+
+    (success, rtt, is_fallback)
+}
+
+/// macOS環境向け: 非同期プロセス (`tokio::process::Command`) でOSスレッドを占有せずにPingを実行
+#[cfg(target_os = "macos")]
+pub async fn ping_resolved_ip_async(
+    ipv4: Ipv4Addr,
+    timeout_ms: u32,
+    packet_size: u32,
+) -> (bool, Option<u32>, bool) {
+    use tokio::process::Command;
+
+    let ip_str = ipv4.to_string();
+    let packet_size_str = packet_size.clamp(32, 10000).to_string();
+    let timeout_str = timeout_ms.to_string();
+
+    let output = Command::new("/sbin/ping")
+        .args([
+            "-c", "1",
+            "-n",
+            "-W", &timeout_str,
+            "-s", &packet_size_str,
+            "-D",
+            &ip_str,
+        ])
+        .output()
+        .await;
+
+    let (mut success, mut rtt) = match output {
+        Ok(out) => {
+            let stdout_str = String::from_utf8_lossy(&out.stdout);
+            let parsed = parse_bsd_ping_output(&stdout_str);
+            if parsed.0 || out.stderr.is_empty() {
+                parsed
+            } else {
+                let stderr_str = String::from_utf8_lossy(&out.stderr);
+                parse_bsd_ping_output(&stderr_str)
+            }
+        }
+        Err(_) => (false, None),
+    };
+
+    let mut is_fallback = false;
+
+    // macOS Sequoia Local Network Privacy (TCC) 回避用フェイルセーフ（非同期実行）
+    if !success && (ipv4.is_private() || ipv4.is_link_local()) {
+        let timeout_secs = ((timeout_ms + 999) / 1000).clamp(1, 5).to_string();
+        let tr_output = Command::new("/usr/sbin/traceroute")
+            .args([
+                "-n",
+                "-q", "1",
+                "-m", "1",
+                "-w", &timeout_secs,
+                &ip_str,
+            ])
+            .output()
+            .await;
 
         if let Ok(out) = tr_output {
             let tr_stdout = String::from_utf8_lossy(&out.stdout);
@@ -288,7 +447,17 @@ pub fn parse_bsd_ping_output(output: &str) -> (bool, Option<u32>) {
 
 /// WindowsおよびmacOS以外のUNIX環境向けのモック/フォールバック実装
 #[cfg(all(not(windows), not(target_os = "macos")))]
+#[allow(dead_code)]
 pub fn ping_resolved_ip(_ipv4: Ipv4Addr, _timeout_ms: u32, _packet_size: u32) -> (bool, Option<u32>, bool) {
+    (true, Some(10), false)
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
+pub async fn ping_resolved_ip_async(
+    _ipv4: Ipv4Addr,
+    _timeout_ms: u32,
+    _packet_size: u32,
+) -> (bool, Option<u32>, bool) {
     (true, Some(10), false)
 }
 
@@ -330,6 +499,16 @@ mod tests {
     fn test_ping_invalid_ip() {
         let (success, _, _) = ping_host("999.999.999.999", 500, 32);
         assert!(!success, "Invalid IP ping should fail");
+    }
+
+    #[test]
+    fn test_ping_reuse_varying_sizes() {
+        let ipv4 = Ipv4Addr::new(127, 0, 0, 1);
+        for &sz in &[32u32, 64, 1472, 2000, 32] {
+            let (success, rtt, _) = ping_resolved_ip(ipv4, 1000, sz);
+            assert!(success, "Repeated localhost ping with {}B should succeed", sz);
+            assert!(rtt.is_some());
+        }
     }
 
     #[test]

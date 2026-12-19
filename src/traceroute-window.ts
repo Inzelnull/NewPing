@@ -72,6 +72,16 @@ let activeEndTime: number | null = null;
 let timerInterval: number | null = null;
 let hopCount = 0;
 let isFinished = false;
+let isTerminalScrollScheduled = false;
+
+function scheduleTerminalScrollToBottom() {
+  if (isTerminalScrollScheduled) return;
+  isTerminalScrollScheduled = true;
+  requestAnimationFrame(() => {
+    isTerminalScrollScheduled = false;
+    tracerouteTerminalBody.scrollTop = tracerouteTerminalBody.scrollHeight;
+  });
+}
 
 /**
  * 画面右下にトースト通知を表示する
@@ -166,8 +176,8 @@ function handleLine(event: TracerouteLineEvent) {
   if (event.target_id !== targetId) return;
 
   const line = event.line;
-  tracerouteTerminalCode.textContent += line + "\n";
-  tracerouteTerminalBody.scrollTop = tracerouteTerminalBody.scrollHeight;
+  tracerouteTerminalCode.appendChild(document.createTextNode(line + "\n"));
+  scheduleTerminalScrollToBottom();
 
   // ホップ番号行（例: "  1   <1 ms   <1 ms   <1 ms  192.168.1.1"）を検出してホップ数を更新
   const hopMatch = line.match(/^\s*(\d+)\s+/);
@@ -214,8 +224,8 @@ function handleFinished(event: TracerouteFinishEvent) {
   btnRerunTraceroute.disabled = false;
 
   const footerNotice = `----------------------------------------------------\n完了時刻: ${endStr} (所要時間: ${durationSec}秒)\n状態: ${event.summary}\n=== Traceroute (ICMP) 完了 ===\n`;
-  tracerouteTerminalCode.textContent += footerNotice;
-  tracerouteTerminalBody.scrollTop = tracerouteTerminalBody.scrollHeight;
+  tracerouteTerminalCode.appendChild(document.createTextNode(footerNotice));
+  scheduleTerminalScrollToBottom();
 }
 
 /**

@@ -15,19 +15,19 @@
 mod pinger;
 mod traceroute;
 
-use pinger::{ping_resolved_ip, resolve_target_ipv4, PingResult, PingTarget};
+use pinger::{ping_resolved_ip_async, resolve_target_ipv4, PingResult, PingTarget};
 use std::fs;
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::{
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     Emitter, Manager, State,
 };
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch, Semaphore};
 use traceroute::{
     save_traceroute_file, start_batch_traceroute, start_traceroute, stop_batch_traceroute,
     stop_traceroute, TracerouteManager,
@@ -222,19 +222,40 @@ const TRAY_ID: &str = "main-tray";
 const TRAY_TOOLTIP_IDLE: &str = "Pingツール - 停止中 (待機中)";
 const TRAY_TOOLTIP_RUNNING: &str = "Pingツール - 実行中 (Ping監視中)";
 
+/// デコード済みトレイアイコンRGBAキャッシュ（600ms点滅時の毎フレームPNG再デコードおよびバッファ複製を排除）
+static TRAY_IDLE_ICON_CACHE: OnceLock<(Vec<u8>, u32, u32)> = OnceLock::new();
+static TRAY_RUNNING_GREEN_ICON_CACHE: OnceLock<(Vec<u8>, u32, u32)> = OnceLock::new();
+static TRAY_RUNNING_RED_ICON_CACHE: OnceLock<(Vec<u8>, u32, u32)> = OnceLock::new();
+
+fn decode_icon_once(cache: &'static OnceLock<(Vec<u8>, u32, u32)>, bytes: &[u8], name: &str) -> tauri::image::Image<'static> {
+    let (rgba, width, height) = cache.get_or_init(|| {
+        let img = tauri::image::Image::from_bytes(bytes).expect(name);
+        (img.rgba().to_vec(), img.width(), img.height())
+    });
+    tauri::image::Image::new(rgba.as_slice(), *width, *height)
+}
+
 /// 停止中（アイドル時）のグレートレイアイコン画像
 fn get_tray_idle_icon() -> tauri::image::Image<'static> {
-    tauri::image::Image::from_bytes(include_bytes!("../icons/tray-idle.png")).expect("idle icon")
+    decode_icon_once(&TRAY_IDLE_ICON_CACHE, include_bytes!("../icons/tray-idle.png"), "idle icon")
 }
 
 /// 実行中アニメーション用の緑色トレイアイコン画像
 fn get_tray_running_green_icon() -> tauri::image::Image<'static> {
-    tauri::image::Image::from_bytes(include_bytes!("../icons/tray-running-green.png")).expect("running green icon")
+    decode_icon_once(
+        &TRAY_RUNNING_GREEN_ICON_CACHE,
+        include_bytes!("../icons/tray-running-green.png"),
+        "running green icon",
+    )
 }
 
 /// 実行中アニメーション用の赤色トレイアイコン画像
 fn get_tray_running_red_icon() -> tauri::image::Image<'static> {
-    tauri::image::Image::from_bytes(include_bytes!("../icons/tray-running-red.png")).expect("running red icon")
+    decode_icon_once(
+        &TRAY_RUNNING_RED_ICON_CACHE,
+        include_bytes!("../icons/tray-running-red.png"),
+        "running red icon",
+    )
 }
 
 /// システムトレイアイコンおよびツールチップの表示状態を更新
@@ -323,7 +344,6 @@ async fn start_ping(
                             get_tray_running_red_icon()
                         };
                         let _ = tray.set_icon(Some(icon));
-                        let _ = tray.set_tooltip(Some(TRAY_TOOLTIP_RUNNING));
                         show_green = !show_green;
                     }
                 }
@@ -355,11 +375,74 @@ async fn start_ping(
         // ターゲットごとの連続NG回数カウント
         let mut consecutive_ng_counts: Vec<u32> = vec![0; targets.len()];
 
-        // 事前に全ターゲットのIPv4アドレスを解決（DNS同期ルックアップをPingループ外で事前実行・キャッシュ）
-        let mut resolved_ips: Vec<Option<Ipv4Addr>> = targets
-            .iter()
-            .map(|t| resolve_target_ipv4(&t.ip))
-            .collect();
+        // 同時実行Pingの上限（多数ターゲット一斉実行時のOSスレッド・プロセス枯渇を防止）
+        const MAX_CONCURRENT_PINGS: usize = 64;
+        let ping_semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_PINGS));
+
+        // Ping結果を最大16ms窓 / 64件単位でバッチ集約してフロントエンドへIPC配信するタスク
+        let (batch_tx, mut batch_rx) = mpsc::unbounded_channel::<PingResult>();
+        let emitter_app_handle = app_handle.clone();
+        let emitter_handle = tokio::spawn(async move {
+            const MAX_BATCH_SIZE: usize = 64;
+            const BATCH_WINDOW_MS: u64 = 16;
+            let mut buffer: Vec<PingResult> = Vec::with_capacity(MAX_BATCH_SIZE);
+
+            while let Some(first) = batch_rx.recv().await {
+                buffer.clear();
+                buffer.push(first);
+
+                let deadline = tokio::time::Instant::now()
+                    + tokio::time::Duration::from_millis(BATCH_WINDOW_MS);
+
+                while buffer.len() < MAX_BATCH_SIZE {
+                    match tokio::time::timeout_at(deadline, batch_rx.recv()).await {
+                        Ok(Some(item)) => buffer.push(item),
+                        Ok(None) | Err(_) => break,
+                    }
+                }
+
+                let _ = emitter_app_handle.emit("ping-results-batch", &buffer);
+            }
+        });
+
+        // 事前に全ターゲットのIPv4アドレスを非同期並行解決（同期DNS待ちによるメインループブロックを排除）
+        let resolved_ips: Arc<Mutex<Vec<Option<Ipv4Addr>>>> =
+            Arc::new(Mutex::new(vec![None; targets.len()]));
+        {
+            let mut resolve_handles = Vec::with_capacity(targets.len());
+            for (idx, target) in targets.iter().enumerate() {
+                // IPv4リテラルはスレッド起動不要で即座にパース
+                if let Ok(ip) = target.ip.trim().parse::<Ipv4Addr>() {
+                    resolved_ips.lock().unwrap()[idx] = Some(ip);
+                    continue;
+                }
+                let ip_str = target.ip.clone();
+                let cache = resolved_ips.clone();
+                resolve_handles.push(tokio::task::spawn_blocking(move || {
+                    if let Some(ipv4) = resolve_target_ipv4(&ip_str) {
+                        cache.lock().unwrap()[idx] = Some(ipv4);
+                    }
+                }));
+            }
+            for h in resolve_handles {
+                tokio::select! {
+                    _ = stop_rx.changed() => {
+                        if *stop_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = h => {}
+                }
+            }
+        }
+
+        if *stop_rx.borrow() {
+            drop(batch_tx);
+            let _ = emitter_handle.await;
+            is_running_clone.store(false, Ordering::SeqCst);
+            update_tray_state(&app_handle_clone, false);
+            return;
+        }
 
         loop {
             tokio::select! {
@@ -377,19 +460,12 @@ async fn start_ping(
                     for (idx, target) in targets.iter().enumerate() {
                         let t_id = target.id.clone();
                         let ip_for_res = target.ip.clone();
-                        let app_h = app_handle.clone();
                         let mut task_stop_rx = stop_rx.clone();
                         let target_delay = if delay_val > 0 { idx as u64 * delay_val } else { 0 };
-
-                        // 未解決の場合は再解決を試行
-                        let target_ipv4 = if let Some(ipv4) = resolved_ips[idx] {
-                            Some(ipv4)
-                        } else if let Some(ipv4) = resolve_target_ipv4(&target.ip) {
-                            resolved_ips[idx] = Some(ipv4);
-                            Some(ipv4)
-                        } else {
-                            None
-                        };
+                        let cached_ipv4 = resolved_ips.lock().unwrap()[idx];
+                        let dns_cache = resolved_ips.clone();
+                        let sem = ping_semaphore.clone();
+                        let tx = batch_tx.clone();
 
                         let handle = tokio::spawn(async move {
                             // 設定されたディレイ（時間差）だけ待機
@@ -408,13 +484,52 @@ async fn start_ping(
                                 return (idx, false);
                             }
 
-                            // ブロッキングICMP API呼び出しをワーカースレッドで実行（解決済みIPv4で直接送信）
-                            let (success, rtt_ms, is_fallback) = if let Some(ipv4) = target_ipv4 {
-                                tokio::task::spawn_blocking(move || {
-                                    ping_resolved_ip(ipv4, timeout_val, round_packet_size)
+                            // 同時実行数制限セマフォを取得（停止要求にも即応）
+                            let _permit = tokio::select! {
+                                _ = task_stop_rx.changed() => {
+                                    if *task_stop_rx.borrow() {
+                                        return (idx, false);
+                                    }
+                                    match sem.acquire().await {
+                                        Ok(p) => p,
+                                        Err(_) => return (idx, false),
+                                    }
+                                }
+                                res = sem.acquire() => {
+                                    match res {
+                                        Ok(p) => p,
+                                        Err(_) => return (idx, false),
+                                    }
+                                }
+                            };
+
+                            if *task_stop_rx.borrow() {
+                                return (idx, false);
+                            }
+
+                            // 未解決ホストは自身のタスク内で非同期DNS再解決（他ターゲットをブロックしない）
+                            let target_ipv4 = if let Some(ipv4) = cached_ipv4 {
+                                Some(ipv4)
+                            } else {
+                                let lookup_ip = ip_for_res.clone();
+                                let resolved = tokio::task::spawn_blocking(move || {
+                                    resolve_target_ipv4(&lookup_ip)
                                 })
                                 .await
-                                .unwrap_or((false, None, false))
+                                .unwrap_or(None);
+                                if let Some(ipv4) = resolved {
+                                    dns_cache.lock().unwrap()[idx] = Some(ipv4);
+                                }
+                                resolved
+                            };
+
+                            if *task_stop_rx.borrow() {
+                                return (idx, false);
+                            }
+
+                            // OS別に最適化された非同期ICMP Pingを実行
+                            let (success, rtt_ms, is_fallback) = if let Some(ipv4) = target_ipv4 {
+                                ping_resolved_ip_async(ipv4, timeout_val, round_packet_size).await
                             } else {
                                 (false, None, false)
                             };
@@ -435,8 +550,8 @@ async fn start_ping(
                                     is_adjusting: round_is_adjusting,
                                     is_fallback,
                                 };
-                                // フロントエンドへ結果を通知
-                                let _ = app_h.emit("ping-result", result);
+                                // バッチ送信用チャネルへ投入
+                                let _ = tx.send(result);
                             }
 
                             (idx, success)
@@ -474,6 +589,8 @@ async fn start_ping(
                 }
             }
         }
+        drop(batch_tx);
+        let _ = emitter_handle.await;
         is_running_clone.store(false, Ordering::SeqCst);
         update_tray_state(&app_handle_clone, false);
     });
@@ -511,33 +628,85 @@ async fn select_folder(default_path: Option<String>) -> Result<Option<String>, S
 
         #[cfg(target_os = "windows")]
         {
-            let script = format!(
-                "[System.Reflection.Assembly]::LoadWithPartialName('System.Windows.Forms') | Out-Null; \
-                 $f = New-Object System.Windows.Forms.FolderBrowserDialog; \
-                 $f.Description = '結果保存先フォルダを選択してください'; \
-                 $f.SelectedPath = '{}'; \
-                 $f.ShowNewFolderButton = $true; \
-                 if ($f.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{ \
-                     Write-Output $f.SelectedPath \
-                 }}",
-                initial_dir.replace('\'', "''")
-            );
+            use std::ffi::c_void;
+            use windows_sys::Win32::Foundation::{HWND, LPARAM};
+            use windows_sys::Win32::System::Com::{
+                CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED,
+            };
+            use windows_sys::Win32::UI::Shell::{
+                SHBrowseForFolderW, SHGetPathFromIDListW, BFFM_INITIALIZED, BFFM_SETSELECTIONW,
+                BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS, BROWSEINFOW,
+            };
+            use windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW;
 
-            let output = std::process::Command::new("powershell")
-                .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-                .output()
-                .map_err(|e| format!("フォルダ選択ダイアログの起動に失敗しました: {}", e))?;
+            struct ComGuard(bool);
+            impl Drop for ComGuard {
+                fn drop(&mut self) {
+                    if self.0 {
+                        unsafe { CoUninitialize() };
+                    }
+                }
+            }
 
-            if output.status.success() {
-                let path_str = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            unsafe extern "system" fn browse_callback(
+                hwnd: HWND,
+                umsg: u32,
+                _lparam: LPARAM,
+                lpdata: LPARAM,
+            ) -> i32 {
+                if umsg == BFFM_INITIALIZED && lpdata != 0 {
+                    SendMessageW(hwnd, BFFM_SETSELECTIONW, 1, lpdata);
+                }
+                0
+            }
+
+            let hr = unsafe { CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32) };
+            let _com_guard = ComGuard(hr >= 0);
+
+            let title_wide: Vec<u16> = "結果保存先フォルダを選択してください"
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let init_dir_wide: Vec<u16> = initial_dir
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let mut display_name = [0u16; 260];
+
+            let bi = BROWSEINFOW {
+                hwndOwner: std::ptr::null_mut(),
+                pidlRoot: std::ptr::null_mut(),
+                pszDisplayName: display_name.as_mut_ptr(),
+                lpszTitle: title_wide.as_ptr(),
+                ulFlags: BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE,
+                lpfn: Some(browse_callback),
+                lParam: if initial_dir.is_empty() {
+                    0
+                } else {
+                    init_dir_wide.as_ptr() as LPARAM
+                },
+                iImage: 0,
+            };
+
+            let pidl = unsafe { SHBrowseForFolderW(&bi) };
+            if pidl.is_null() {
+                return Ok(None);
+            }
+
+            let mut path_buf = [0u16; 1024];
+            let ok = unsafe { SHGetPathFromIDListW(pidl, path_buf.as_mut_ptr()) };
+            unsafe { CoTaskMemFree(pidl as *const c_void) };
+
+            if ok != 0 {
+                let len = path_buf.iter().position(|&c| c == 0).unwrap_or(path_buf.len());
+                let path_str = String::from_utf16_lossy(&path_buf[..len]);
                 if path_str.is_empty() {
                     Ok(None)
                 } else {
                     Ok(Some(path_str))
                 }
             } else {
-                let err_str = String::from_utf8_lossy(&output.stderr);
-                Err(format!("フォルダ選択に失敗しました: {}", err_str))
+                Ok(None)
             }
         }
         #[cfg(target_os = "macos")]

@@ -351,6 +351,9 @@ pub async fn start_batch_traceroute(
     let total_count = targets.len();
 
     let completed_counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    // 多数ターゲット時の一斉プロセス起動によるCPU/メモリ/ネットワーク輻輳を防止するため並列数を制限
+    const MAX_CONCURRENT_TRACEROUTES: usize = 16;
+    let concurrency_limit = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_TRACEROUTES));
 
     let mut handles = Vec::with_capacity(targets.len());
 
@@ -360,8 +363,90 @@ pub async fn start_batch_traceroute(
         let mut t_stop_rx = stop_rx.clone();
         let app_h = app_handle.clone();
         let counter = completed_counter.clone();
+        let sem = concurrency_limit.clone();
 
         let handle = tokio::spawn(async move {
+            // セマフォ取得中もキャンセル指示を即座に受け付ける
+            let _permit = tokio::select! {
+                _ = t_stop_rx.changed() => {
+                    if *t_stop_rx.borrow() {
+                        let now = now_millis();
+                        let c_done = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                        let _ = app_h.emit(
+                            "batch-traceroute-progress",
+                            BatchTracerouteProgressEvent {
+                                completed_count: c_done,
+                                total_count,
+                                target_name: t.name.clone(),
+                                target_ip: t.ip.clone(),
+                                success: false,
+                            },
+                        );
+                        return SingleTargetOutput {
+                            target: t,
+                            start_time: now,
+                            end_time: now,
+                            success: false,
+                            lines: vec!["※ ユーザーによって一括Tracerouteが中断されました".to_string()],
+                            status_summary: "ユーザー中断".to_string(),
+                        };
+                    }
+                    match sem.acquire().await {
+                        Ok(p) => p,
+                        Err(_) => {
+                            let now = now_millis();
+                            return SingleTargetOutput {
+                                target: t,
+                                start_time: now,
+                                end_time: now,
+                                success: false,
+                                lines: vec!["※ 実行制御エラー".to_string()],
+                                status_summary: "中断".to_string(),
+                            };
+                        }
+                    }
+                }
+                res = sem.acquire() => {
+                    match res {
+                        Ok(p) => p,
+                        Err(_) => {
+                            let now = now_millis();
+                            return SingleTargetOutput {
+                                target: t,
+                                start_time: now,
+                                end_time: now,
+                                success: false,
+                                lines: vec!["※ 実行制御エラー".to_string()],
+                                status_summary: "中断".to_string(),
+                            };
+                        }
+                    }
+                }
+            };
+
+            if *t_stop_rx.borrow() {
+                let now = now_millis();
+                let c_done = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                let _ = app_h.emit(
+                    "batch-traceroute-progress",
+                    BatchTracerouteProgressEvent {
+                        completed_count: c_done,
+                        total_count,
+                        target_name: t.name.clone(),
+                        target_ip: t.ip.clone(),
+                        success: false,
+                    },
+                );
+                return SingleTargetOutput {
+                    target: t,
+                    start_time: now,
+                    end_time: now,
+                    success: false,
+                    lines: vec!["※ ユーザーによって一括Tracerouteが中断されました".to_string()],
+                    status_summary: "ユーザー中断".to_string(),
+                };
+            }
+
             let t_start = now_millis();
             let t_ip = t.ip.trim().to_string();
 

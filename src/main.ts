@@ -82,10 +82,23 @@ interface BatchTracerouteResult {
   filename: string;
 }
 
+/** ストリーム表示用の軽量履歴エントリ */
+interface StreamEntry {
+  success: boolean;
+  rtt: number;
+  timestamp: number;
+  packetSize: number;
+  isAdjusting: boolean;
+  isFallback: boolean;
+}
+
 // ------------------------------------------------------------------------------
 // アプリケーション状態変数 (App State)
 // ------------------------------------------------------------------------------
 let currentTargets: PingTarget[] = [];
+/** ターゲットIDからのO(1)高速参照用マップ */
+const targetMap = new Map<string, PingTarget>();
+let activeTabId: string = "results";
 let isRunning = false;
 let pingIntervalSec: number = 1;
 let pingTimeoutMs: number = 1000;
@@ -104,6 +117,27 @@ let isBatchTracerouteRunning = false;
 const statsMap = new Map<string, TargetStats>();
 /** 現在NG状態となっているターゲット一覧マップ（不通検知ポップアップ用） */
 const activeNgTargets = new Map<string, { id: string; name: string; ip: string }>();
+
+/** 仮想化ストリーム描画用データ・キャッシュ */
+const STREAM_ITEM_SIZE = 20;
+const STREAM_ITEM_GAP = 3;
+const STREAM_ITEM_PITCH = STREAM_ITEM_SIZE + STREAM_ITEM_GAP;
+const STICKY_COLS_WIDTH = 345;
+const STREAM_ROW_HEIGHT = 28;
+const HORIZONTAL_OVERSCAN = 6;
+const VERTICAL_OVERSCAN = 4;
+
+const streamDataMap = new Map<string, StreamEntry[]>();
+const streamWidthMap = new Map<string, number>();
+let rowTargetIds: string[] = [];
+
+/** 差分フラッシュ制御用フラグ・キュー */
+const dirtyStatusIds = new Set<string>();
+const dirtyWidthIds = new Set<string>();
+let needsAutoScrollRight = false;
+let needsStreamRepaint = false;
+let needsStatsRender = false;
+let isUiFlushScheduled = false;
 
 /** 高速DOM参照用キャッシュMap */
 const streamElMap = new Map<string, HTMLElement>();
@@ -307,6 +341,8 @@ function showToast(message: string, type: "success" | "error" | "info" = "info")
  * @param tabId "results" | "settings" | "options" | "stats"
  */
 function switchTab(tabId: string) {
+  activeTabId = tabId;
+
   // ナビゲーションタブボタンのアクティブ状態更新
   tabBtns.forEach((btn) => {
     const isTarget = btn.getAttribute("data-tab") === tabId;
@@ -322,12 +358,17 @@ function switchTab(tabId: string) {
 
   // タブ切り替え時の初期描画・スクロール処理
   if (tabId === "stats") {
+    needsStatsRender = false;
+    renderStatsSummary();
     renderStatsTable();
   } else if (tabId === "results") {
     if (resultsTbody.children.length !== currentTargets.length && !isRunning) {
       syncResultsTableStructure();
     }
+    flushDirtyStatusAndWidths();
     scrollResultsToRight();
+    needsStreamRepaint = true;
+    scheduleUiFlush();
   }
 }
 
@@ -343,6 +384,7 @@ function scrollResultsToRight() {
     isScrollScheduled = false;
     if (resultsTableWrapper) {
       resultsTableWrapper.scrollLeft = resultsTableWrapper.scrollWidth;
+      renderVisibleStreams();
     }
   });
 }
@@ -412,13 +454,18 @@ function parseConfigText(text: string): PingTarget[] {
 function updateSettingsPreview() {
   const text = configTextarea.value;
   currentTargets = parseConfigText(text);
+  targetMap.clear();
+  for (const t of currentTargets) {
+    targetMap.set(t.id, t);
+  }
   targetCountBadge.textContent = `${currentTargets.length} 件登録中`;
 
-  // サイドバーのプレビューリストを更新
-  previewList.innerHTML = "";
+  // サイドバーのプレビューリストを更新（DocumentFragmentで一括挿入）
+  previewList.textContent = "";
   if (currentTargets.length === 0) {
     previewList.innerHTML = '<div style="color: var(--text-muted); font-size: 12px; padding: 6px;">ターゲットがありません</div>';
   } else {
+    const frag = document.createDocumentFragment();
     currentTargets.forEach((t) => {
       const item = document.createElement("div");
       item.className = "preview-item";
@@ -426,8 +473,9 @@ function updateSettingsPreview() {
         <span class="preview-item-name">${escapeHtml(t.name)}</span>
         <span class="preview-item-ip">${escapeHtml(t.ip)}</span>
       `;
-      previewList.appendChild(item);
+      frag.appendChild(item);
     });
+    previewList.appendChild(frag);
   }
 
   // Ping未実行中であれば結果テーブル行構造と統計マップも同期
@@ -437,9 +485,8 @@ function updateSettingsPreview() {
   }
 
   // 削除されたターゲットのNGアラートをクリーンアップ
-  const validIds = new Set(currentTargets.map((t) => t.id));
   for (const id of activeNgTargets.keys()) {
-    if (!validIds.has(id)) {
+    if (!targetMap.has(id)) {
       activeNgTargets.delete(id);
     }
   }
@@ -522,19 +569,26 @@ function syncResultsTableStructure() {
   streamElMap.clear();
   statusElMap.clear();
   countElMap.clear();
+  streamDataMap.clear();
+  streamWidthMap.clear();
+  dirtyStatusIds.clear();
+  dirtyWidthIds.clear();
+  rowTargetIds = [];
+  hideStreamTooltip();
 
   if (currentTargets.length === 0) {
     resultsEmpty.classList.remove("hidden");
     resultsContainer.style.display = "none";
-    resultsTbody.innerHTML = "";
+    resultsTbody.textContent = "";
     return;
   }
 
   resultsEmpty.classList.add("hidden");
   resultsContainer.style.display = "flex";
 
-  // テーブル行を生成
-  resultsTbody.innerHTML = "";
+  // テーブル行をDocumentFragmentで一括生成
+  resultsTbody.textContent = "";
+  const frag = document.createDocumentFragment();
   currentTargets.forEach((t) => {
     const row = document.createElement("tr");
     row.id = `row-${t.id}`;
@@ -555,12 +609,10 @@ function syncResultsTableStructure() {
         0
       </td>
       <td class="col-stream">
-        <div class="stream-container" id="stream-${t.id}">
-          <!-- 左側が過去、右側が最新の応答結果 -->
-        </div>
+        <div class="stream-container" id="stream-${t.id}"></div>
       </td>
     `;
-    resultsTbody.appendChild(row);
+    frag.appendChild(row);
 
     // DOM要素の参照をキャッシュMapに登録
     const streamEl = row.querySelector(`#stream-${t.id}`) as HTMLElement;
@@ -569,7 +621,11 @@ function syncResultsTableStructure() {
     if (streamEl) streamElMap.set(t.id, streamEl);
     if (statusEl) statusElMap.set(t.id, statusEl);
     if (countEl) countElMap.set(t.id, countEl);
+    streamDataMap.set(t.id, []);
+    streamWidthMap.set(t.id, 0);
+    rowTargetIds.push(t.id);
   });
+  resultsTbody.appendChild(frag);
 }
 
 // 応答履歴ストリーム上でマウスホイール操作による横スクロールを有効化
@@ -615,6 +671,32 @@ function hideStreamTooltip(): void {
 }
 
 /**
+ * タイムスタンプを高速に HH:MM:SS 文字列へ変換（ホバー時のみ遅延実行、Intlコストを回避）
+ */
+function formatTimeHHMMSS(timestamp: number): string {
+  const d = new Date(timestamp);
+  const h = d.getHours();
+  const m = d.getMinutes();
+  const s = d.getSeconds();
+  return `${h < 10 ? "0" : ""}${h}:${m < 10 ? "0" : ""}${m}:${s < 10 ? "0" : ""}${s}`;
+}
+
+/**
+ * ストリームエントリからツールチップ表示文字列を遅延生成する関数
+ */
+function formatEntryTooltip(entry: StreamEntry): string {
+  const timeStr = formatTimeHHMMSS(entry.timestamp);
+  if (entry.success) {
+    const note = entry.isFallback ? " [macOS TCC制限回避(Traceroute)]" : "";
+    return `[${timeStr}] 応答: ${entry.rtt}ms (${entry.packetSize}B)${note}`;
+  }
+  if (entry.isAdjusting) {
+    return `[${timeStr}] Timeout (NG・パケット調整中) (${entry.packetSize}B)`;
+  }
+  return `[${timeStr}] Timeout (NG) (${entry.packetSize}B)`;
+}
+
+/**
  * ホバー中アイテムの座標に基づきツールチップ位置を更新する関数
  */
 function updateStreamTooltipPosition(): void {
@@ -624,11 +706,20 @@ function updateStreamTooltipPosition(): void {
     return;
   }
 
-  const text = activeTooltipItem.getAttribute("data-tooltip");
-  if (!text) {
+  const targetId = activeTooltipItem.dataset.targetId;
+  const idxStr = activeTooltipItem.dataset.entryIdx;
+  if (!targetId || idxStr === undefined) {
     hideStreamTooltip();
     return;
   }
+  const entries = streamDataMap.get(targetId);
+  const entry = entries?.[parseInt(idxStr, 10)];
+  if (!entry) {
+    hideStreamTooltip();
+    return;
+  }
+
+  const text = formatEntryTooltip(entry);
 
   const itemRect = activeTooltipItem.getBoundingClientRect();
   const wrapperRect = resultsTableWrapper.getBoundingClientRect();
@@ -683,7 +774,7 @@ resultsTableWrapper.addEventListener("mouseover", (e: MouseEvent) => {
   const target = e.target as HTMLElement | null;
   if (!target) return;
   const item = target.closest(".stream-item") as HTMLElement | null;
-  if (item && item.hasAttribute("data-tooltip")) {
+  if (item && item.dataset.targetId) {
     showStreamTooltip(item);
   }
 });
@@ -695,170 +786,329 @@ resultsTableWrapper.addEventListener("mouseout", (e: MouseEvent) => {
     hideStreamTooltip();
   } else if (related?.closest(".stream-item")) {
     const newItem = related.closest(".stream-item") as HTMLElement;
-    if (newItem !== activeTooltipItem && newItem.hasAttribute("data-tooltip")) {
+    if (newItem !== activeTooltipItem && newItem.dataset.targetId) {
       showStreamTooltip(newItem);
     }
   }
 });
 
-// スクロール時にツールチップ位置を更新（固定列に潜った場合は非表示）
+// スクロール時に仮想化ストリームとツールチップ位置を更新（固定列に潜った場合は非表示）
 resultsTableWrapper.addEventListener("scroll", () => {
+  needsStreamRepaint = true;
+  scheduleUiFlush();
   if (activeTooltipItem) {
     updateStreamTooltipPosition();
   }
 });
 
 window.addEventListener("resize", () => {
+  if (activeTabId === "results") {
+    needsStreamRepaint = true;
+    scheduleUiFlush();
+  }
   if (activeTooltipItem) {
     updateStreamTooltipPosition();
   }
 });
 
 /**
- * バックエンドから届いた1回分のPing結果イベントを処理し、UIや統計情報を更新する関数
- * @param result 受信したPing結果データ
+ * ターゲット行が未生成の場合にのみ該当行を動的追加するヘルパー
  */
-function handlePingResult(result: PingResult) {
-  updateTargetStats(result);
+function ensureTargetRowExists(result: PingResult): void {
+  if (streamElMap.has(result.id)) return;
 
-  // 全監視対象が1度でも応答成功したか判定（Setによる高速 O(1) 判定）
-  if (result.success && !hasReachedAllOk) {
-    successfulTargetIds.add(result.id);
-    if (currentTargets.length > 0 && successfulTargetIds.size >= currentTargets.length) {
-      hasReachedAllOk = true;
-      updateResultsPanelDesc();
-    }
-  }
+  const target = targetMap.get(result.id);
+  const targetName = target ? target.name : result.ip;
+  const targetIp = result.ip;
 
-  const isAdjusting = result.is_adjusting !== undefined
-    ? result.is_adjusting
-    : (autoDecreasePacketSize && !hasReachedAllOk);
+  const row = document.createElement("tr");
+  row.id = `row-${result.id}`;
+  row.setAttribute("data-target-id", result.id);
+  row.setAttribute("data-target-name", targetName);
+  row.setAttribute("data-target-ip", targetIp);
+  row.innerHTML = `
+    <td class="col-target">
+      <div class="target-info">
+        <span class="target-name">${escapeHtml(targetName)}</span>
+        <span class="target-ip">${escapeHtml(targetIp)}</span>
+      </div>
+    </td>
+    <td class="col-status">
+      <span class="badge-status idle" id="status-${result.id}">監視中</span>
+    </td>
+    <td class="col-count" id="count-${result.id}">
+      0
+    </td>
+    <td class="col-stream">
+      <div class="stream-container" id="stream-${result.id}"></div>
+    </td>
+  `;
+  resultsTbody.appendChild(row);
+  resultsEmpty.classList.add("hidden");
+  resultsContainer.style.display = "flex";
 
-  // キャッシュMapから高速取得（なければフォールバック検索）
-  let streamEl = streamElMap.get(result.id) ?? document.getElementById(`stream-${result.id}`);
-  let statusEl = statusElMap.get(result.id) ?? document.getElementById(`status-${result.id}`);
-  let countEl = countElMap.get(result.id) ?? document.getElementById(`count-${result.id}`);
+  const streamEl = row.querySelector(`#stream-${result.id}`) as HTMLElement;
+  const statusEl = row.querySelector(`#status-${result.id}`) as HTMLElement;
+  const countEl = row.querySelector(`#count-${result.id}`) as HTMLElement;
 
-  // テーブル行が未生成の場合は、該当行のみを動的に追加（テーブル全体の破棄・全行再初期化は絶対に行わない）
-  if (!streamEl) {
-    const target = currentTargets.find((t) => t.id === result.id);
-    const targetName = target ? target.name : result.ip;
-    const targetIp = result.ip;
+  if (streamEl) streamElMap.set(result.id, streamEl);
+  if (statusEl) statusElMap.set(result.id, statusEl);
+  if (countEl) countElMap.set(result.id, countEl);
+  if (!streamDataMap.has(result.id)) streamDataMap.set(result.id, []);
+  streamWidthMap.set(result.id, 0);
+  rowTargetIds.push(result.id);
+}
 
-    const row = document.createElement("tr");
-    row.id = `row-${result.id}`;
-    row.setAttribute("data-target-id", result.id);
-    row.setAttribute("data-target-name", targetName);
-    row.setAttribute("data-target-ip", targetIp);
-    row.innerHTML = `
-      <td class="col-target">
-        <div class="target-info">
-          <span class="target-name">${escapeHtml(targetName)}</span>
-          <span class="target-ip">${escapeHtml(targetIp)}</span>
-        </div>
-      </td>
-      <td class="col-status">
-        <span class="badge-status idle" id="status-${result.id}">監視中</span>
-      </td>
-      <td class="col-count" id="count-${result.id}">
-        0
-      </td>
-      <td class="col-stream">
-        <div class="stream-container" id="stream-${result.id}">
-        </div>
-      </td>
-    `;
-    resultsTbody.appendChild(row);
-    resultsEmpty.classList.add("hidden");
-    resultsContainer.style.display = "flex";
-
-    streamEl = row.querySelector(`#stream-${result.id}`) as HTMLElement;
-    statusEl = row.querySelector(`#status-${result.id}`) as HTMLElement;
-    countEl = row.querySelector(`#count-${result.id}`) as HTMLElement;
-
-    if (streamEl) streamElMap.set(result.id, streamEl);
-    if (statusEl) statusElMap.set(result.id, statusEl);
-    if (countEl) countElMap.set(result.id, countEl);
-  }
-
-  // 送信回数バッジの更新
-  if (countEl) {
-    const stats = statsMap.get(result.id);
-    countEl.textContent = stats ? stats.sent.toString() : "1";
-  }
-
-  // ストリームアイテム（〇 / ×）の生成
-  const item = document.createElement("div");
-  const timeStr = new Date(result.timestamp).toLocaleTimeString();
-  const pktSize = result.packet_size ?? currentRuntimePacketSize ?? pingPacketSize;
-
-  if (result.success) {
-    const rtt = result.rtt_ms ?? 0;
-    const isFallback = !!result.is_fallback;
-    item.className = isFallback ? "stream-item ok fallback" : "stream-item ok";
-    item.textContent = "〇";
-    const note = isFallback ? " [macOS TCC制限回避(Traceroute)]" : "";
-    item.setAttribute("data-tooltip", `[${timeStr}] 応答: ${rtt}ms (${pktSize}B)${note}`);
-
-    if (statusEl) {
-      statusEl.className = isFallback ? "badge-status ok fallback" : "badge-status ok";
-      statusEl.textContent = `${rtt} ms`;
-    }
-  } else {
-    if (isAdjusting) {
-      item.className = "stream-item ng adjusting";
-      item.textContent = "×";
-      item.setAttribute("data-tooltip", `[${timeStr}] Timeout (NG・パケット調整中) (${pktSize}B)`);
-
-      if (statusEl) {
-        statusEl.className = "badge-status ng adjusting";
-        statusEl.textContent = "調整中";
+/**
+ * ダーティな行の最新ステータスバッジ・送信回数・ストリーム幅のみを差分反映する関数
+ */
+function flushDirtyStatusAndWidths(): void {
+  if (dirtyStatusIds.size > 0) {
+    dirtyStatusIds.forEach((id) => {
+      const countEl = countElMap.get(id);
+      if (countEl) {
+        const stats = statsMap.get(id);
+        countEl.textContent = stats ? stats.sent.toString() : "0";
       }
-    } else {
-      item.className = "stream-item ng";
-      item.textContent = "×";
-      item.setAttribute("data-tooltip", `[${timeStr}] Timeout (NG) (${pktSize}B)`);
 
-      if (statusEl) {
-        statusEl.className = "badge-status ng";
-        statusEl.textContent = "Timeout";
+      const statusEl = statusElMap.get(id);
+      const entries = streamDataMap.get(id);
+      const latest = entries && entries.length > 0 ? entries[entries.length - 1] : null;
+      if (statusEl && latest) {
+        if (latest.success) {
+          const nextCls = latest.isFallback ? "badge-status ok fallback" : "badge-status ok";
+          const nextTxt = `${latest.rtt} ms`;
+          if (statusEl.className !== nextCls) statusEl.className = nextCls;
+          if (statusEl.textContent !== nextTxt) statusEl.textContent = nextTxt;
+        } else if (latest.isAdjusting) {
+          if (statusEl.className !== "badge-status ng adjusting") statusEl.className = "badge-status ng adjusting";
+          if (statusEl.textContent !== "調整中") statusEl.textContent = "調整中";
+        } else {
+          if (statusEl.className !== "badge-status ng") statusEl.className = "badge-status ng";
+          if (statusEl.textContent !== "Timeout") statusEl.textContent = "Timeout";
+        }
+      }
+    });
+    dirtyStatusIds.clear();
+  }
+
+  if (dirtyWidthIds.size > 0) {
+    dirtyWidthIds.forEach((id) => {
+      const streamEl = streamElMap.get(id);
+      const entries = streamDataMap.get(id);
+      if (!streamEl || !entries) return;
+      const targetWidth = entries.length > 0 ? entries.length * STREAM_ITEM_PITCH - STREAM_ITEM_GAP : 0;
+      if (streamWidthMap.get(id) !== targetWidth) {
+        streamEl.style.width = `${targetWidth}px`;
+        streamWidthMap.set(id, targetWidth);
+      }
+    });
+    dirtyWidthIds.clear();
+  }
+}
+
+/**
+ * 画面内に見えている行・水平範囲のストリームアイテム（〇/×）のみをDOM再利用で仮想化描画する関数
+ */
+function renderVisibleStreams(): void {
+  if (activeTabId !== "results" || rowTargetIds.length === 0) return;
+
+  const scrollLeft = resultsTableWrapper.scrollLeft;
+  const scrollTop = resultsTableWrapper.scrollTop;
+  const visibleStreamWidth = Math.max(200, resultsTableWrapper.clientWidth - STICKY_COLS_WIDTH);
+  const clientHeight = resultsTableWrapper.clientHeight || 500;
+
+  const startRow = Math.max(0, Math.floor(scrollTop / STREAM_ROW_HEIGHT) - VERTICAL_OVERSCAN);
+  const endRow = Math.min(
+    rowTargetIds.length,
+    Math.ceil((scrollTop + clientHeight) / STREAM_ROW_HEIGHT) + VERTICAL_OVERSCAN
+  );
+
+  const visibleStartIdx = Math.max(0, Math.floor(scrollLeft / STREAM_ITEM_PITCH) - HORIZONTAL_OVERSCAN);
+  const visibleEndIdxMax = Math.ceil((scrollLeft + visibleStreamWidth) / STREAM_ITEM_PITCH) + HORIZONTAL_OVERSCAN;
+
+  for (let r = 0; r < rowTargetIds.length; r++) {
+    const id = rowTargetIds[r];
+    const streamEl = streamElMap.get(id);
+    if (!streamEl) continue;
+
+    // 縦スクロールで画面外の行は子ノードを解放してDOM総数を極小維持
+    if (r < startRow || r >= endRow) {
+      if (streamEl.childElementCount > 0) {
+        streamEl.textContent = "";
+      }
+      continue;
+    }
+
+    const entries = streamDataMap.get(id);
+    if (!entries || entries.length === 0) {
+      if (streamEl.childElementCount > 0) {
+        streamEl.textContent = "";
+      }
+      continue;
+    }
+
+    const startIdx = visibleStartIdx;
+    const endIdx = Math.min(entries.length, visibleEndIdxMax);
+    const needed = Math.max(0, endIdx - startIdx);
+
+    // 既存DOMノードを再利用しつつ過不足のみ調整
+    while (streamEl.childElementCount < needed) {
+      streamEl.appendChild(document.createElement("div"));
+    }
+    while (streamEl.childElementCount > needed) {
+      streamEl.removeChild(streamEl.lastElementChild!);
+    }
+
+    const children = streamEl.children;
+    for (let i = 0; i < needed; i++) {
+      const entryIdx = startIdx + i;
+      const entry = entries[entryIdx];
+      const el = children[i] as HTMLElement;
+
+      let nextCls: string;
+      let nextText: string;
+      if (entry.success) {
+        nextCls = entry.isFallback ? "stream-item ok fallback" : "stream-item ok";
+        nextText = "〇";
+      } else {
+        nextCls = entry.isAdjusting ? "stream-item ng adjusting" : "stream-item ng";
+        nextText = "×";
+      }
+
+      const leftPx = `${entryIdx * STREAM_ITEM_PITCH}px`;
+      if (el.className !== nextCls) el.className = nextCls;
+      if (el.textContent !== nextText) el.textContent = nextText;
+      if (el.style.left !== leftPx) el.style.left = leftPx;
+      if (el.dataset.targetId !== id) el.dataset.targetId = id;
+      const idxStr = String(entryIdx);
+      if (el.dataset.entryIdx !== idxStr) el.dataset.entryIdx = idxStr;
+    }
+  }
+
+  if (activeTooltipItem) {
+    updateStreamTooltipPosition();
+  }
+}
+
+/**
+ * 1フレームあたり最大1回に統合したUIフラッシュスケジューラ（レイアウトスラッシングを完全防止）
+ */
+function scheduleUiFlush(): void {
+  if (isUiFlushScheduled) return;
+  isUiFlushScheduled = true;
+  requestAnimationFrame(() => {
+    isUiFlushScheduled = false;
+
+    if (activeTabId === "results") {
+      const hadDirty = dirtyStatusIds.size > 0 || dirtyWidthIds.size > 0;
+      if (hadDirty) {
+        flushDirtyStatusAndWidths();
+      }
+      if (needsAutoScrollRight) {
+        needsAutoScrollRight = false;
+        resultsTableWrapper.scrollLeft = resultsTableWrapper.scrollWidth;
+      }
+      if (needsStreamRepaint || hadDirty) {
+        needsStreamRepaint = false;
+        renderVisibleStreams();
       }
     }
-  }
 
-  // ストリームコンテナへの追加と上限件数（maxStreamItems）による古い結果の切り詰め
-  if (streamEl) {
-    streamEl.appendChild(item);
-
-    if (streamEl.children.length > maxStreamItems) {
-      streamEl.removeChild(streamEl.firstElementChild!);
+    if (needsStatsRender && activeTabId === "stats") {
+      needsStatsRender = false;
+      renderStatsSummary();
+      renderStatsTable();
     }
+  });
+}
 
-    // 最新結果（右端）へ自動スクロール
-    scrollResultsToRight();
-  }
+/**
+ * バッチ受信した複数のPing結果をまとめて状態反映し、1回のrAFで効率的にUI更新する関数
+ */
+function handlePingResultsBatch(results: PingResult[]) {
+  if (!results || results.length === 0) return;
 
-  // NGアラートポップアップの追跡と状態更新
+  let allOkJustReached = false;
   let ngChanged = false;
-  if (!result.success) {
-    if (!activeNgTargets.has(result.id)) {
-      const target = currentTargets.find((t) => t.id === result.id) || statsMap.get(result.id);
-      activeNgTargets.set(result.id, {
-        id: result.id,
-        name: target ? target.name : result.ip,
-        ip: result.ip,
-      });
-      ngChanged = true;
+
+  for (let i = 0; i < results.length; i++) {
+    const result = results[i];
+    updateTargetStats(result);
+
+    // 全監視対象が1度でも応答成功したか判定（Setによる高速 O(1) 判定）
+    if (result.success && !hasReachedAllOk) {
+      successfulTargetIds.add(result.id);
+      if (currentTargets.length > 0 && successfulTargetIds.size >= currentTargets.length) {
+        hasReachedAllOk = true;
+        allOkJustReached = true;
+      }
     }
-  } else {
-    if (activeNgTargets.has(result.id)) {
+
+    const isAdjusting = result.is_adjusting !== undefined
+      ? result.is_adjusting
+      : (autoDecreasePacketSize && !hasReachedAllOk);
+
+    ensureTargetRowExists(result);
+
+    let entries = streamDataMap.get(result.id);
+    if (!entries) {
+      entries = [];
+      streamDataMap.set(result.id, entries);
+    }
+
+    const pktSize = result.packet_size ?? currentRuntimePacketSize ?? pingPacketSize;
+    entries.push({
+      success: result.success,
+      rtt: result.rtt_ms ?? 0,
+      timestamp: result.timestamp,
+      packetSize: pktSize,
+      isAdjusting,
+      isFallback: !!result.is_fallback,
+    });
+
+    if (entries.length > maxStreamItems) {
+      entries.splice(0, entries.length - maxStreamItems);
+    } else {
+      dirtyWidthIds.add(result.id);
+    }
+    dirtyStatusIds.add(result.id);
+
+    // NGアラートポップアップの追跡と状態更新
+    if (!result.success) {
+      if (!activeNgTargets.has(result.id)) {
+        const target = targetMap.get(result.id) || statsMap.get(result.id);
+        activeNgTargets.set(result.id, {
+          id: result.id,
+          name: target ? target.name : result.ip,
+          ip: result.ip,
+        });
+        ngChanged = true;
+      }
+    } else if (activeNgTargets.has(result.id)) {
       activeNgTargets.delete(result.id);
       ngChanged = true;
     }
   }
+
+  if (allOkJustReached) {
+    updateResultsPanelDesc();
+  }
   if (ngChanged) {
     renderNgAlertPopup();
   }
+
+  needsAutoScrollRight = true;
+  needsStreamRepaint = true;
+  needsStatsRender = true;
+  scheduleUiFlush();
+}
+
+/**
+ * バックエンドから届いた1回分のPing結果イベントを処理する互換エントリーポイント
+ */
+function handlePingResult(result: PingResult) {
+  handlePingResultsBatch([result]);
 }
 
 /**
@@ -867,7 +1117,7 @@ function handlePingResult(result: PingResult) {
 function renderNgAlertPopup() {
   if (activeNgTargets.size === 0) {
     ngAlertPopup.classList.add("hidden");
-    ngAlertList.innerHTML = "";
+    ngAlertList.textContent = "";
     ngAlertCount.textContent = "0件";
     return;
   }
@@ -875,7 +1125,8 @@ function renderNgAlertPopup() {
   ngAlertPopup.classList.remove("hidden");
   ngAlertCount.textContent = `${activeNgTargets.size}件`;
 
-  ngAlertList.innerHTML = "";
+  ngAlertList.textContent = "";
+  const frag = document.createDocumentFragment();
   activeNgTargets.forEach((target) => {
     const item = document.createElement("div");
     item.className = "ng-alert-item";
@@ -886,8 +1137,9 @@ function renderNgAlertPopup() {
       </div>
       <span class="ng-alert-item-badge">不通 (NG)</span>
     `;
-    ngAlertList.appendChild(item);
+    frag.appendChild(item);
   });
+  ngAlertList.appendChild(frag);
 }
 
 // 履歴クリアボタン
@@ -903,14 +1155,22 @@ btnClearHistory.addEventListener("click", async () => {
 
   activeNgTargets.clear();
   renderNgAlertPopup();
+  hideStreamTooltip();
+  dirtyStatusIds.clear();
+  dirtyWidthIds.clear();
 
-  document.querySelectorAll(".stream-container").forEach((el) => {
-    el.innerHTML = "";
+  streamDataMap.forEach((arr) => {
+    arr.length = 0;
   });
-  document.querySelectorAll(".col-count").forEach((el) => {
+  streamElMap.forEach((el, id) => {
+    el.textContent = "";
+    el.style.width = "0px";
+    streamWidthMap.set(id, 0);
+  });
+  countElMap.forEach((el) => {
     el.textContent = "0";
   });
-  document.querySelectorAll(".badge-status").forEach((el) => {
+  statusElMap.forEach((el) => {
     el.className = "badge-status idle";
     el.textContent = isRunning ? "監視中" : "待機中";
   });
@@ -950,7 +1210,7 @@ function initStatsMap() {
 function updateTargetStats(result: PingResult) {
   let stats = statsMap.get(result.id);
   if (!stats) {
-    const target = currentTargets.find((t) => t.id === result.id);
+    const target = targetMap.get(result.id);
     stats = {
       id: result.id,
       ip: result.ip,
@@ -981,26 +1241,6 @@ function updateTargetStats(result: PingResult) {
     stats.failed += 1;
     stats.latestRtt = null;
   }
-
-  scheduleStatsUpdate();
-}
-
-let isStatsRenderScheduled = false;
-
-/**
- * 統計情報の描画更新を requestAnimationFrame でバッチ処理する関数
- */
-function scheduleStatsUpdate() {
-  if (isStatsRenderScheduled) return;
-  isStatsRenderScheduled = true;
-  requestAnimationFrame(() => {
-    isStatsRenderScheduled = false;
-    renderStatsSummary();
-    const statsPanel = document.getElementById("view-stats");
-    if (statsPanel?.classList.contains("active")) {
-      renderStatsTable();
-    }
-  });
 }
 
 /**
@@ -1902,11 +2142,14 @@ function setTracerouteTimeout(val: number) {
 function setStreamItems(val: number) {
   maxStreamItems = Math.max(50, Math.min(1000, val));
   updateOptionsUI(true);
-  document.querySelectorAll(".stream-container").forEach((streamEl) => {
-    while (streamEl.children.length > maxStreamItems) {
-      streamEl.removeChild(streamEl.firstChild!);
+  streamDataMap.forEach((entries, id) => {
+    if (entries.length > maxStreamItems) {
+      entries.splice(0, entries.length - maxStreamItems);
+      dirtyWidthIds.add(id);
     }
   });
+  needsStreamRepaint = true;
+  scheduleUiFlush();
 }
 
 // 各種入力欄のイベントリスナー
@@ -2546,7 +2789,12 @@ async function handleRequestClose() {
  * DOM読み込み完了時に実行されるメイン初期化関数
  */
 async function initApp() {
-  // バックエンドからのPing結果イベントの受信設定
+  // バックエンドからのPing結果バッチイベントの受信設定（高効率バッチ配信）
+  await listen<PingResult[]>("ping-results-batch", (event) => {
+    handlePingResultsBatch(event.payload);
+  });
+
+  // 単発Ping結果イベントの受信設定（後方互換）
   await listen<PingResult>("ping-result", (event) => {
     handlePingResult(event.payload);
   });

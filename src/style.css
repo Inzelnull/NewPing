@@ -702,22 +702,20 @@ input, textarea, button {
   border: 1px solid rgba(110, 118, 129, 0.25);
 }
 
-/* Stream cell: horizontal list of ○ and × (oldest on left, newest on right) */
+/* Stream cell: horizontal virtualized list of ○ and × (oldest on left, newest on right) */
 .stream-container {
-  display: flex;
-  align-items: center;
-  gap: 3px;
+  position: relative;
   overflow: visible;
-  padding: 1px 0;
-  width: max-content;
   min-height: 22px;
   height: 22px;
   box-sizing: border-box;
+  contain: layout style;
 }
 
 .stream-item {
-  position: relative;
-  flex-shrink: 0;
+  position: absolute;
+  top: 1px;
+  left: 0;
   width: 20px;
   height: 20px;
   border-radius: var(--radius-xs);
